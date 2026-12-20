@@ -1,0 +1,322 @@
+{
+  "name": "Porch USA - Daily Animal Comedy Reels",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "30 0,3,7 * * *"
+            }
+          ]
+        }
+      },
+      "id": "a1111111-1111-4111-8111-111111111111",
+      "name": "Schedule Trigger (US Peak IST)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -680,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://generativelanguage.googleapis.com/v1beta/models/{{ $env.GEMINI_MODEL || 'gemini-3.5-flash-lite' }}:generateContent",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-goog-api-key",
+              "value": "={{ $env.GEMINI_API_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  contents: [{\n    parts: [{\n      text: `You are the creative director for \"Porch USA\", a viral American animal porch comedy Facebook Reels page targeting US and Tier-1 audiences in natural American English.\n\nCreate ONE fresh, hilarious, photorealistic 10-second vertical (9:16) scene prompt formatted for Google Flow (Omni 1.2 Flash), plus a punchy American English Facebook Reel caption and viral hashtags.\n\nStrict creative requirements:\n1. Setting: Authentic suburban American front porch (wooden deck, welcome mat, Amazon delivery boxes, Adirondack chair, ring/doorbell cam or handheld smartphone realism, warm afternoon/golden hour light).\n2. 3-second visual hook: Something surprising, expressive, or chaotic happens within the first 3 seconds (e.g., raccoon inspecting packages like a porch inspector, golden retriever arguing with a delivery sprinkler, possum trying to steal a porch snack, grumpy house cat confronting a squirrel standoff).\n3. 10-second pacing: Clear beginning (0-3s hook), escalation (3-7s comedic twist), and punchline reaction (7-10s).\n4. Technical prompt style for Omni 1.2 Flash: 9:16 vertical framing, photorealistic 720p candid camera motion, crisp natural audio/foley cues, no on-screen text, no watermarks.\n5. Caption: 1-2 short, relatable American English sentences with a light CTA (e.g. tagging a neighbor or rating the porch guest).\n6. Hashtags: 6 to 10 high-relevance US animal comedy & Reels hashtags.\n\nTimestamp seed for uniqueness: ${$now.toISO()}`\n    }]\n  }],\n  generationConfig: {\n    temperature: 0.95,\n    responseMimeType: \"application/json\",\n    responseSchema: {\n      type: \"OBJECT\",\n      properties: {\n        video_prompt: { type: \"STRING\" },\n        caption: { type: \"STRING\" },\n        hashtags: { type: \"STRING\" }\n      },\n      required: [\"video_prompt\", \"caption\", \"hashtags\"]\n    }\n  }\n}) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "b2222222-2222-4222-8222-222222222222",
+      "name": "Gemini Prompt & Metadata",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -440,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const response = $input.first().json;\nconst rawText = response?.candidates?.[0]?.content?.parts?.[0]?.text;\n\nif (!rawText) {\n  throw new Error('Gemini API returned no candidate text: ' + JSON.stringify(response));\n}\n\nconst cleaned = rawText\n  .replace(/^```json\\s*/i, '')\n  .replace(/^```\\s*/i, '')\n  .replace(/```\\s*$/i, '')\n  .trim();\n\nconst parsed = JSON.parse(cleaned);\nif (!parsed.video_prompt || !parsed.caption || !parsed.hashtags) {\n  throw new Error('Missing required fields in Gemini JSON: ' + cleaned);\n}\n\nreturn [\n  {\n    json: {\n      video_prompt: parsed.video_prompt.trim(),\n      caption: parsed.caption.trim(),\n      hashtags: parsed.hashtags.trim(),\n      description: `${parsed.caption.trim()}\\n\\n${parsed.hashtags.trim()}`\n    }\n  }\n];"
+      },
+      "id": "c3333333-3333-4333-8333-333333333333",
+      "name": "Parse Gemini JSON",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -200,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:8000/run-video-pipeline",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  video_prompt: $json.video_prompt,\n  caption: $json.caption,\n  hashtags: $json.hashtags,\n  publish_directly: false\n}) }}",
+        "options": {
+          "timeout": 600000
+        }
+      },
+      "id": "d4444444-4444-4444-8444-444444444444",
+      "name": "Run Browser Video Pipeline",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        40,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v27.0/{{ $env.FB_PAGE_ID }}/video_reels",
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "specifyBody": "keypair",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "upload_phase",
+              "value": "start"
+            },
+            {
+              "name": "access_token",
+              "value": "={{ $env.FB_PAGE_ACCESS_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "e5555555-5555-4555-8555-555555555555",
+      "name": "Meta Reels Step 1: Start",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        280,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "read",
+        "fileSelector": "={{ $('Run Browser Video Pipeline').item.json.container_video_path }}",
+        "options": {
+          "dataPropertyName": "data"
+        }
+      },
+      "id": "f6666666-6666-4666-8666-666666666666",
+      "name": "Read Clean MP4",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        520,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Meta Reels Step 1: Start').item.json.upload_url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=OAuth {{ $env.FB_PAGE_ACCESS_TOKEN }}"
+            },
+            {
+              "name": "offset",
+              "value": "0"
+            },
+            {
+              "name": "file_size",
+              "value": "={{ $('Run Browser Video Pipeline').item.json.file_size_bytes }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/octet-stream"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "binaryData",
+        "inputDataFieldName": "data",
+        "options": {
+          "timeout": 300000
+        }
+      },
+      "id": "a7777777-7777-4777-8777-777777777777",
+      "name": "Meta Reels Step 2: Upload Binary",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        760,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v27.0/{{ $env.FB_PAGE_ID }}/video_reels",
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "specifyBody": "keypair",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "upload_phase",
+              "value": "finish"
+            },
+            {
+              "name": "video_state",
+              "value": "PUBLISHED"
+            },
+            {
+              "name": "video_id",
+              "value": "={{ $('Meta Reels Step 1: Start').item.json.video_id }}"
+            },
+            {
+              "name": "description",
+              "value": "={{ $('Parse Gemini JSON').item.json.description }}"
+            },
+            {
+              "name": "access_token",
+              "value": "={{ $env.FB_PAGE_ACCESS_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "b8888888-8888-4888-8888-888888888888",
+      "name": "Meta Reels Step 3: Finish & Publish",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1000,
+        240
+      ]
+    }
+  ],
+  "connections": {
+    "Schedule Trigger (US Peak IST)": {
+      "main": [
+        [
+          {
+            "node": "Gemini Prompt & Metadata",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini Prompt & Metadata": {
+      "main": [
+        [
+          {
+            "node": "Parse Gemini JSON",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Gemini JSON": {
+      "main": [
+        [
+          {
+            "node": "Run Browser Video Pipeline",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Browser Video Pipeline": {
+      "main": [
+        [
+          {
+            "node": "Meta Reels Step 1: Start",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Meta Reels Step 1: Start": {
+      "main": [
+        [
+          {
+            "node": "Read Clean MP4",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Clean MP4": {
+      "main": [
+        [
+          {
+            "node": "Meta Reels Step 2: Upload Binary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Meta Reels Step 2: Upload Binary": {
+      "main": [
+        [
+          {
+            "node": "Meta Reels Step 3: Finish & Publish",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Kolkata"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}

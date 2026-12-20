@@ -1,0 +1,19 @@
+# Secrets (CRITICAL - never push!)
+.env
+*.env.local
+
+# Python virtual environment & cache
+.venv/
+worker/myvenv/
+__pycache__/
+*.pyc
+
+# Generated videos & logs
+output/
+*.mp4
+*.log
+
+# Playwright / browser state
+chrome_profile/
+browser_data/
+*.session
