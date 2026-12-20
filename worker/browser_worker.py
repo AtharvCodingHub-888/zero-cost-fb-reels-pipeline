@@ -1529,18 +1529,50 @@ async def remove_watermark_via_browser(context: BrowserContext, raw_path: Path, 
         logger.info("Uploading raw MP4 to watermark remover: %s", raw_path)
         await file_input.set_input_files(str(raw_path))
 
-        # Some versions show an explicit Process/Remove button after selecting the file
-        start_btn = await _first_visible(
-            page,
-            [
-                "button:has-text('Remove Watermark')",
-                "button:has-text('Process')",
-                "button:has-text('Start')",
-            ],
-            timeout_ms=2500,
-        )
-        if start_btn:
-            await start_btn.click()
+        # Wait for "Start Local Cleanup" (or Process/Remove Watermark) to appear & enable after video loads
+        start_selectors = [
+            "button:has-text('Start Local Cleanup')",
+            "[role='button']:has-text('Start Local Cleanup')",
+            "a:has-text('Start Local Cleanup')",
+            "button:has-text('Local Cleanup')",
+            "button:has-text('Remove Watermark')",
+            "button:has-text('Process')",
+            "button:has-text('Start')",
+        ]
+
+        async def _try_click_cleanup_start() -> bool:
+            btn = page.get_by_role(
+                "button",
+                name=re.compile(r"Start\s+Local\s+Cleanup|Local\s+Cleanup|Remove\s+Watermark|Process", re.I),
+            ).first
+            try:
+                if await _safe_count(btn) > 0 and await _safe_is_visible(btn, 400) and await btn.is_enabled():
+                    await btn.scroll_into_view_if_needed()
+                    await btn.click()
+                    logger.info("Clicked watermark cleanup button (%s).", (await btn.inner_text()).strip())
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+
+            fallback_btn = await _first_visible(page, start_selectors, timeout_ms=400)
+            if fallback_btn:
+                try:
+                    if await fallback_btn.is_enabled():
+                        await fallback_btn.scroll_into_view_if_needed()
+                        await fallback_btn.click()
+                        logger.info("Clicked watermark cleanup button (%s).", (await fallback_btn.inner_text()).strip())
+                        return True
+                except Exception:  # noqa: BLE001
+                    pass
+            return False
+
+        clicked_start = False
+        start_deadline = time.monotonic() + 15
+        while time.monotonic() < start_deadline:
+            if await _try_click_cleanup_start():
+                clicked_start = True
+                break
+            await page.wait_for_timeout(500)
 
         logger.info("Waiting for frame-by-frame WebCodecs watermark removal (timeout=%ds)...", WATERMARK_TIMEOUT_SEC)
         deadline = time.monotonic() + WATERMARK_TIMEOUT_SEC
@@ -1551,6 +1583,9 @@ async def remove_watermark_via_browser(context: BrowserContext, raw_path: Path, 
         ]
 
         while time.monotonic() < deadline:
+            if not clicked_start:
+                clicked_start = await _try_click_cleanup_start()
+
             dl_btn = await _first_visible(page, download_selectors, timeout_ms=1000)
             if dl_btn and await dl_btn.is_enabled():
                 async with page.expect_download(timeout=60_000) as download_info:
