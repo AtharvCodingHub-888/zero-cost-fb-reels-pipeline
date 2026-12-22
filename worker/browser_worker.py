@@ -74,6 +74,10 @@ FB_GRAPH_BASE = "https://graph.facebook.com/v27.0"
 RAW_DIR.mkdir(parents=True, exist_ok=True)
 CLEAN_DIR.mkdir(parents=True, exist_ok=True)
 CHROME_USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
+if not any(isinstance(h, logging.FileHandler) for h in logger.handlers):
+    _fh = logging.FileHandler(OUTPUT_DIR / "worker.log", encoding="utf-8")
+    _fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s - %(message)s"))
+    logger.addHandler(_fh)
 
 app = FastAPI(title="Porch USA Reels Browser Worker", version="1.0.0")
 _pipeline_lock = asyncio.Lock()
@@ -239,42 +243,104 @@ async def _dismiss_promo_banners(page: Page) -> None:
         pass
 
 
+async def _is_in_agent_sidebar(loc: Locator) -> bool:
+    """Return True if locator lives inside the right-hand 'Untitled session' Flow Agent sidebar."""
+    try:
+        return bool(
+            await loc.evaluate(
+                """(el) => {
+                    const rect = el.getBoundingClientRect();
+                    const inRightPane = rect && rect.width > 0 && rect.left >= window.innerWidth * 0.58;
+                    let p = el;
+                    while (p) {
+                        const t = p.innerText || '';
+                        if (t.includes('Untitled session') && (
+                            inRightPane ||
+                            t.includes('A cozy cabin in the woods') ||
+                            t.includes('Edit a video with Omni') ||
+                            t.includes('stylized character portrait')
+                        )) {
+                            return p.tagName !== 'BODY' && p.tagName !== 'HTML';
+                        }
+                        p = p.parentElement;
+                    }
+                    return false;
+                }"""
+            )
+        )
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def _close_agent_sidebar_if_open(page: Page) -> None:
+    """Collapse the right-hand 'Untitled session' Agent panel so the bottom-center composer bar is used."""
+    agent_marker = page.get_by_text(re.compile(r"Untitled session", re.I)).first
+    if not await _safe_is_visible(agent_marker, 300):
+        return
+
+    logger.info("Detected right-hand 'Untitled session' Agent panel; collapsing it to use bottom Video bar...")
+    try:
+        clicked = await page.evaluate(
+            """() => {
+                const header = Array.from(document.querySelectorAll('*')).find(
+                    el => el.children.length === 0 && (el.textContent || '').trim() === 'Untitled session'
+                );
+                if (!header) return false;
+                let row = header.parentElement;
+                for (let i = 0; i < 4 && row; i++) {
+                    const btns = Array.from(row.querySelectorAll('button')).filter(b => {
+                        const r = b.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0 && r.x > window.innerWidth * 0.65;
+                    });
+                    if (btns.length >= 2) {
+                        const explicit = btns.find(b => /close|collapse|hide|panel|sidebar/i.test(b.getAttribute('aria-label') || ''));
+                        (explicit || btns[btns.length - 1]).click();
+                        return true;
+                    }
+                    row = row.parentElement;
+                }
+                return false;
+            }"""
+        )
+        if clicked:
+            await asyncio.sleep(0.6)
+            logger.info("Collapsed 'Untitled session' Agent panel.")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Agent panel collapse attempt note: %s", exc)
+
+
 async def _get_bottom_prompt_box(page: Page) -> Optional[Locator]:
     """Locate the bottom-center creation prompt bar, ignoring top search and right Agent sidebar."""
     vp = page.viewport_size or {"width": 1360, "height": 900}
     min_y = vp["height"] * 0.45
     max_x_canvas = vp["width"] * 0.72
 
-    # 1. Check explicit placeholders ("What do you want to create?"), preferring main canvas over right sidebar
+    # 1. Check explicit placeholders ("What do you want to create?"), rejecting Agent sidebar
     explicit_loc = page.get_by_placeholder(re.compile(r"What do you want to create|Describe", re.I))
     exp_cnt = await _safe_count(explicit_loc)
-    fallback_explicit: Optional[Locator] = None
     for idx in range(exp_cnt - 1, -1, -1):
         cand = explicit_loc.nth(idx)
         if not await _safe_is_visible(cand, 200):
             continue
+        if await _is_in_agent_sidebar(cand):
+            continue
         try:
             box = await cand.bounding_box()
-            if box and box["y"] >= min_y:
-                if box["x"] < max_x_canvas:
-                    return cand
-                if fallback_explicit is None:
-                    fallback_explicit = cand
+            if box and box["y"] >= min_y and box["x"] < max_x_canvas:
+                return cand
         except Exception:  # noqa: BLE001
             continue
-    if fallback_explicit is not None:
-        return fallback_explicit
 
-    # 2. Fallback: find visible textarea / contenteditable in bottom half, preferring main canvas over sidebar
+    # 2. Fallback: find visible textarea / contenteditable in bottom-center canvas (never Agent sidebar)
     candidates = page.locator("textarea, [contenteditable='true'][role='textbox'], [contenteditable='true']")
     cnt = await _safe_count(candidates)
     best_canvas_loc: Optional[Locator] = None
     best_canvas_y = -1.0
-    best_any_loc: Optional[Locator] = None
-    best_any_y = -1.0
     for idx in range(cnt):
         loc = candidates.nth(idx)
         if not await _safe_is_visible(loc, 150):
+            continue
+        if await _is_in_agent_sidebar(loc):
             continue
         try:
             ph = (await loc.get_attribute("placeholder") or "").lower()
@@ -287,12 +353,9 @@ async def _get_bottom_prompt_box(page: Page) -> Optional[Locator]:
             if box["x"] < max_x_canvas and box["y"] > best_canvas_y:
                 best_canvas_y = box["y"]
                 best_canvas_loc = loc
-            if box["y"] > best_any_y:
-                best_any_y = box["y"]
-                best_any_loc = loc
         except Exception:  # noqa: BLE001
             continue
-    return best_canvas_loc or best_any_loc
+    return best_canvas_loc
 
 
 async def _find_bottom_pill_button(page: Page, pattern: re.Pattern[str]) -> Optional[Locator]:
@@ -304,7 +367,7 @@ async def _find_bottom_pill_button(page: Page, pattern: re.Pattern[str]) -> Opti
     cnt = await _safe_count(btns)
     for idx in range(cnt - 1, -1, -1):
         btn = btns.nth(idx)
-        if not await _safe_is_visible(btn, 200):
+        if not await _safe_is_visible(btn, 200) or await _is_in_agent_sidebar(btn):
             continue
         try:
             box = await btn.bounding_box()
@@ -381,9 +444,22 @@ async def _ensure_flow_workspace_ready(context: BrowserContext, page: Page) -> P
 
         page = await _get_active_page(context, page)
         if "/project/" in page.url.lower() and not await _has_captcha_or_login_gate(page):
-            bottom_box = await _get_bottom_prompt_box(page)
-            if bottom_box:
+            await _close_agent_sidebar_if_open(page)
+            # Wait briefly for bottom-center prompt bar to settle after sidebar closes
+            for _ in range(4):
+                bottom_box = await _get_bottom_prompt_box(page)
+                if bottom_box:
+                    return page
+                await asyncio.sleep(0.5)
+
+            # Fallback: if no bottom-center box appeared, check any non-search prompt box on screen
+            fallback_box = page.get_by_placeholder(re.compile(r"What do you want to create", re.I)).last
+            if await _safe_count(fallback_box) > 0 and await _safe_is_visible(fallback_box, 400):
+                logger.warning("Using visible 'What do you want to create?' prompt box fallback.")
                 return page
+
+            if not notified:
+                await _dump_flow_ui_diagnostics(page, "Waiting for bottom prompt box in /project/")
 
         if not notified:
             logger.warning(
@@ -850,85 +926,245 @@ async def _enforce_single_output_count(page: Page) -> None:
             continue
 
 
-async def _enforce_google_flow_settings(context: BrowserContext, page: Page) -> Page:
-    """Directly target the bottom Nano/Video pill below frames and set Video -> Ingredients -> 9:16 -> x1 -> 10s (30 credits) -> 720p."""
-    page = await _get_active_page(context, page)
-    logger.info("Configuring bottom Flow bar (Nano -> Video -> Ingredients -> 9:16 -> Omni 1.2 Flash -> 720p -> 10 Sec -> x1)...")
+async def _click_composer_mode_pill(page: Page) -> bool:
+    """Locate the bottom composer bar near the prompt box and click its Nano/Image/Video mode pill."""
+    try:
+        prompt_box = await _get_bottom_prompt_box(page)
+    except Exception:  # noqa: BLE001
+        prompt_box = None
 
-    async def _popup_has_video_controls() -> bool:
-        r916 = page.get_by_role("button", name=re.compile(r"^9:16$", re.I)).first
-        rx1 = page.get_by_role("button", name=re.compile(r"^x1$", re.I)).first
-        ing = page.get_by_role("button", name=re.compile(r"^Ingredients$", re.I)).first
-        return (await _safe_is_visible(r916, 200)) or (await _safe_is_visible(rx1, 200)) or (await _safe_is_visible(ing, 200))
+    skip_re = re.compile(
+        r"^(?:\+|add|clear|close|dismiss|send|upload|mic|arrow_forward|start generation|generate|submit)$",
+        re.I,
+    )
 
-    # 1. Click the bottom 'Nano' / mode / settings pill (never the top search bar)
-    if not await _popup_has_video_controls():
-        bottom_pill = await _find_bottom_pill_button(
-            page,
-            re.compile(r"Nano|Video|Image|Agent|720p|360p|10\s*s|x[124]|Omni|Veo", re.I),
-        )
-        if not bottom_pill:
-            # Fallback: look for any bottom-half button with aria-haspopup / combobox / Nano / Video / Image
-            vp = page.viewport_size or {"width": 1360, "height": 900}
-            min_y = vp["height"] * 0.45
-            fb_loc = page.locator(
-                "button:has-text('Nano'), button:has-text('Video'), button:has-text('Image'), button[aria-haspopup], [role='combobox']"
-            )
-            cnt = await _safe_count(fb_loc)
-            for idx in range(cnt - 1, -1, -1):
-                cand = fb_loc.nth(idx)
-                if not await _safe_is_visible(cand, 150):
+    if prompt_box is not None:
+        container = prompt_box
+        for depth in range(1, 7):
+            container = container.locator("xpath=..")
+            btns = container.locator("button, [role='button']")
+            cnt = await _safe_count(btns)
+            if cnt < 2 or cnt > 12:
+                continue
+
+            described: list[tuple[int, str, str, object]] = []
+            for idx in range(cnt):
+                cand = btns.nth(idx)
+                if not await _safe_is_visible(cand, 150) or await _is_in_agent_sidebar(cand):
                     continue
                 try:
                     box = await cand.bounding_box()
-                    if box and box["y"] >= min_y:
-                        bottom_pill = cand
-                        break
+                    if not box or box["y"] < 200 or box["width"] < 20 or box["height"] < 18:
+                        continue
+                    txt = (await cand.inner_text()).strip()
+                    aria = (await cand.get_attribute("aria-label") or "").strip()
+                    described.append((idx, txt, aria, cand))
                 except Exception:  # noqa: BLE001
                     continue
-        if bottom_pill:
-            logger.info("Clicking bottom Nano/Settings pill...")
-            await bottom_pill.click()
-            await asyncio.sleep(0.45)
+
+            if described:
+                logger.info(
+                    "Bottom composer container (depth=%d) buttons: %s",
+                    depth,
+                    [(t, a) for _, t, a, _ in described],
+                )
+                # First pass: match known mode/settings labels
+                mode_re = re.compile(r"Nano|Image|Video|720p|360p|10\s*s|x[124]|Omni|Veo|Agent", re.I)
+                for _, txt, aria, cand in described:
+                    combined = f"{txt} {aria}".strip()
+                    if mode_re.search(combined) and not skip_re.match(txt or aria):
+                        logger.info("Clicking composer mode pill: text=%r aria=%r", txt, aria)
+                        await cand.click()
+                        await asyncio.sleep(0.5)
+                        return True
+                # Second pass: click the non-submit, non-add pill button in the bar
+                for _, txt, aria, cand in described:
+                    combined = f"{txt} {aria}".strip()
+                    if combined and (skip_re.match(txt) or skip_re.match(aria)):
+                        continue
+                    if txt in ("+", "→", "↑", ""):
+                        if "mode" not in aria.lower() and "model" not in aria.lower() and "setting" not in aria.lower():
+                            continue
+                    logger.info("Clicking fallback composer pill: text=%r aria=%r", txt, aria)
+                    await cand.click()
+                    await asyncio.sleep(0.5)
+                    return True
+
+    bottom_pill = await _find_bottom_pill_button(
+        page,
+        re.compile(r"Nano|Image|Video|Agent|720p|360p|10\s*s|x[124]|Omni|Veo", re.I),
+    )
+    if not bottom_pill:
+        vp = page.viewport_size or {"width": 1360, "height": 900}
+        min_y = vp["height"] * 0.45
+        fb_loc = page.locator(
+            "button:has-text('Nano'), button:has-text('Image'), button:has-text('Video'), button:has-text('720p'), button:has-text('x1'), button:has-text('x4')"
+        )
+        cnt = await _safe_count(fb_loc)
+        for idx in range(cnt - 1, -1, -1):
+            cand = fb_loc.nth(idx)
+            if not await _safe_is_visible(cand, 150) or await _is_in_agent_sidebar(cand):
+                continue
+            try:
+                box = await cand.bounding_box()
+                if box and box["y"] >= min_y:
+                    bottom_pill = cand
+                    break
+            except Exception:  # noqa: BLE001
+                continue
+
+    if bottom_pill:
+        try:
+            pill_txt = (await bottom_pill.inner_text()).strip()
+            pill_aria = (await bottom_pill.get_attribute("aria-label")) or ""
+            logger.info("Clicking bottom Nano/Mode pill: text=%r aria=%r", pill_txt, pill_aria)
+        except Exception:  # noqa: BLE001
+            logger.info("Clicking bottom Nano/Mode pill...")
+        await bottom_pill.click()
+        await asyncio.sleep(0.5)
+        return True
+    return False
+
+
+async def _enforce_google_flow_settings(context: BrowserContext, page: Page) -> Page:
+    """Directly target the bottom Nano/Video pill below frames and set Video -> Ingredients -> 9:16 -> x1 -> 10s (30 credits) -> 720p."""
+    page = await _get_active_page(context, page)
+    await _close_agent_sidebar_if_open(page)
+    logger.info("Configuring bottom Flow bar (Nano -> Video -> Ingredients -> 9:16 -> Omni 1.2 Flash -> 720p -> 10 Sec -> x1)...")
+
+    async def _popup_has_video_controls() -> bool:
+        # Check Video-only controls across button/radio/tab/text, NOT 9:16 or x1 which exist in Image mode too
+        for role in ("button", "tab", "radio"):
+            for pat in (r"^Ingredients$", r"^Frames$", r"^720p$"):
+                if await _safe_is_visible(page.get_by_role(role, name=re.compile(pat, re.I)).first, 150):
+                    return True
+        for pat in (r"10\s*Sec", r"Omni\s*1\.2\s*Flash"):
+            if await _safe_is_visible(page.get_by_text(re.compile(pat, re.I)).first, 150):
+                return True
+        return False
+
+    async def _click_popup_toggle(pattern: str, label: str) -> bool:
+        """Click a segmented toggle inside the Flow popup across radio/tab/button/menuitemradio/text."""
+        rx = re.compile(pattern, re.I)
+        for role in ("radio", "tab", "button", "menuitemradio", "option"):
+            loc = page.get_by_role(role, name=rx)
+            cnt = await _safe_count(loc)
+            for idx in range(cnt - 1, -1, -1):
+                cand = loc.nth(idx)
+                if not await _safe_is_visible(cand, 200) or await _is_in_agent_sidebar(cand):
+                    continue
+                try:
+                    box = await cand.bounding_box()
+                    if box and box["y"] < 80:
+                        continue
+                    txt = (await cand.inner_text()).strip()
+                    if len(txt) > 22:
+                        continue
+                    await cand.click()
+                    await asyncio.sleep(0.25)
+                    logger.info("Selected %s via role=%s (%r).", label, role, txt)
+                    return True
+                except Exception:  # noqa: BLE001
+                    continue
+
+        # Fallback: visible text match in lower 75% of canvas (outside Agent sidebar)
+        vp = page.viewport_size or {"width": 1360, "height": 900}
+        txt_loc = page.get_by_text(rx)
+        cnt = await _safe_count(txt_loc)
+        for idx in range(cnt - 1, -1, -1):
+            cand = txt_loc.nth(idx)
+            if not await _safe_is_visible(cand, 200) or await _is_in_agent_sidebar(cand):
+                continue
+            try:
+                box = await cand.bounding_box()
+                if box and box["y"] >= vp["height"] * 0.25:
+                    await cand.click()
+                    await asyncio.sleep(0.25)
+                    logger.info("Selected %s via text match.", label)
+                    return True
+            except Exception:  # noqa: BLE001
+                continue
+        return False
+
+    async def _select_video_mode_in_popup() -> bool:
+        # Try every interactive element type Google Flow uses for "Video" (tab, radio, button, menuitem, option, text)
+        for role in ("tab", "radio", "menuitem", "menuitemradio", "option", "button"):
+            loc = page.get_by_role(role, name=re.compile(r"^\s*(?:Create\s+)?Video\b", re.I))
+            cnt = await _safe_count(loc)
+            for idx in range(cnt - 1, -1, -1):
+                cand = loc.nth(idx)
+                if not await _safe_is_visible(cand, 250) or await _is_in_agent_sidebar(cand):
+                    continue
+                try:
+                    box = await cand.bounding_box()
+                    if box and box["y"] < 80:
+                        continue
+                    # Don't re-click a closed bottom pill that already shows "Video · 720p..."
+                    txt = (await cand.inner_text()).strip()
+                    if len(txt) > 18 or "720p" in txt.lower() or "360p" in txt.lower():
+                        continue
+                    if "true" in (
+                        await cand.get_attribute("aria-selected"),
+                        await cand.get_attribute("aria-checked"),
+                        await cand.get_attribute("aria-pressed"),
+                    ):
+                        logger.info("'Video' mode already active (role=%s).", role)
+                        return True
+                    await cand.click()
+                    await asyncio.sleep(0.4)
+                    logger.info("Clicked 'Video' mode via role=%s (%r).", role, txt)
+                    return True
+                except Exception:  # noqa: BLE001
+                    continue
+
+        # Fallback: exact visible text "Video" in the bottom half of the canvas
+        vp = page.viewport_size or {"width": 1360, "height": 900}
+        txt_loc = page.get_by_text(re.compile(r"^\s*Video\s*$", re.I))
+        cnt = await _safe_count(txt_loc)
+        for idx in range(cnt - 1, -1, -1):
+            cand = txt_loc.nth(idx)
+            if not await _safe_is_visible(cand, 250) or await _is_in_agent_sidebar(cand):
+                continue
+            try:
+                box = await cand.bounding_box()
+                if box and box["y"] >= vp["height"] * 0.25:
+                    await cand.click()
+                    await asyncio.sleep(0.4)
+                    logger.info("Clicked 'Video' mode via text match.")
+                    return True
+            except Exception:  # noqa: BLE001
+                continue
+        return False
+
+    # 1. Open the bottom 'Nano' / 'Image' / 'Video' pill ONLY if Video controls aren't already open
+    if not await _popup_has_video_controls():
+        if await _click_composer_mode_pill(page):
             page = await _get_active_page(context, page)
 
-    # 2. From Agent / Video / Image options -> select "Video"
-    video_opt = (
-        page.get_by_role("button", name=re.compile(r"^Video$", re.I))
-        .or_(page.get_by_role("menuitem", name=re.compile(r"^Video$", re.I)))
-        .or_(page.get_by_role("option", name=re.compile(r"^Video$", re.I)))
-    )
-    if await _safe_count(video_opt) > 0 and await _safe_is_visible(video_opt.first, 500):
-        await video_opt.first.click()
-        await asyncio.sleep(0.35)
-        logger.info("Selected Video mode.")
+    # 2. Switch from Image/Nano/Agent -> Video (try twice if first click only switched a menu)
+    for _ in range(2):
+        if await _popup_has_video_controls():
+            await _select_video_mode_in_popup()
+            break
+        clicked_video = await _select_video_mode_in_popup()
+        if not await _popup_has_video_controls():
+            if await _click_composer_mode_pill(page):
+                page = await _get_active_page(context, page)
+        if clicked_video and await _popup_has_video_controls():
+            break
 
-    # If switching from Nano -> Video closed the mode menu without opening Video settings, reopen the Video pill
+    # Strictly require confirmed Video-mode controls before ever filling/submitting prompt
     if not await _popup_has_video_controls():
-        video_pill = await _find_bottom_pill_button(
-            page,
-            re.compile(r"Video|720p|360p|10\s*s|x[124]|Omni|Veo", re.I),
+        diag = await _dump_flow_ui_diagnostics(page, "Video mode controls not visible")
+        raise RuntimeError(
+            f"Google Flow did not switch to Video mode (refusing to submit in Image/Agent mode). Visible: {diag}"
         )
-        if video_pill:
-            await video_pill.click()
-            await asyncio.sleep(0.45)
 
     # 3. Select "Ingredients" (instead of Frames)
-    ingredients_btn = (
-        page.get_by_role("button", name=re.compile(r"^Ingredients$", re.I))
-        .or_(page.get_by_role("tab", name=re.compile(r"^Ingredients$", re.I)))
-    )
-    if await _safe_count(ingredients_btn) > 0 and await _safe_is_visible(ingredients_btn.first, 500):
-        await ingredients_btn.first.click()
-        await asyncio.sleep(0.25)
-        logger.info("Selected Ingredients (instead of Frames).")
+    await _click_popup_toggle(r"^\s*Ingredients\s*$", "Ingredients (instead of Frames)")
 
     # 4. Select "9:16" aspect ratio
-    aspect_btn = page.get_by_role("button", name=re.compile(r"^9:16$", re.I))
-    if await _safe_count(aspect_btn) > 0 and await _safe_is_visible(aspect_btn.first, 500):
-        await aspect_btn.first.click()
-        await asyncio.sleep(0.2)
-        logger.info("Selected 9:16 aspect ratio.")
+    await _click_popup_toggle(r"^\s*9:16\s*$", "9:16 aspect ratio")
 
     # 5. Select "Omni 1.2 Flash" model if dropdown is visible inside popup
     model_dropdown = page.get_by_text(re.compile(r"Omni\s*1\.2\s*Flash|Omni|Veo", re.I)).first
@@ -963,29 +1199,37 @@ async def _enforce_google_flow_settings(context: BrowserContext, page: Page) -> 
             logger.info("Model already set to Omni 1.2 Flash.")
 
     # 6. Select "720p" resolution
-    res_720 = page.get_by_role("button", name=re.compile(r"^720p$", re.I))
-    if await _safe_count(res_720) > 0 and await _safe_is_visible(res_720.first, 450):
-        await res_720.first.click()
-        await asyncio.sleep(0.2)
-        logger.info("Selected 720p resolution.")
+    await _click_popup_toggle(r"^\s*720p\s*$", "720p resolution")
 
-    # 7. Select "x1" (NOT x4 — saves credits, single generation only)
-    x1_btn = page.get_by_role("button", name=re.compile(r"^x1$", re.I))
-    if await _safe_count(x1_btn) > 0 and await _safe_is_visible(x1_btn.first, 450):
-        await x1_btn.first.click()
-        await asyncio.sleep(0.2)
-        logger.info("Selected x1 output count.")
+    # 7. Select "x1" (NOT x4 — saves credits, single generation only) across radio/tab/button/text
+    x1_clicked = await _click_popup_toggle(r"^\s*(?:x1|1x|1)\s*$", "x1 output count")
+    if not x1_clicked:
+        x1_clicked = await _click_popup_toggle(r"^1\s*(?:video|output)$", "x1 output count")
+    if not x1_clicked:
+        # If Google Flow shows output count as a collapsed dropdown (e.g. "x2" / "x4"), open it first
+        if await _click_popup_toggle(r"^\s*(?:x?[234]|[234]x)\s*$", "output count dropdown"):
+            await _click_popup_toggle(r"^\s*(?:x1|1x|1(?:\s*(?:video|output))?)\s*$", "x1 output count")
 
-    # Safety abort if x2 / x4 is somehow checked
-    for bad_pattern in (r"^\s*x?[24]\s*$", r"^\s*[24]x\s*$"):
-        bad_loc = page.get_by_role("radio", name=re.compile(bad_pattern, re.IGNORECASE)).first
-        try:
-            if await _safe_is_visible(bad_loc, 150) and await bad_loc.get_attribute("aria-checked") == "true":
-                raise RuntimeError("Safety abort: Output count > 1 (x2/x4) detected.")
-        except RuntimeError:
-            raise
-        except Exception:  # noqa: BLE001
-            continue
+    # Safety abort if x2 / x3 / x4 is STILL checked after attempting x1 selection
+    for bad_pattern in (r"^\s*x?[234]\s*$", r"^\s*[234]x\s*$"):
+        for role in ("radio", "tab", "button"):
+            bad_loc = page.get_by_role(role, name=re.compile(bad_pattern, re.IGNORECASE)).first
+            try:
+                if (
+                    await _safe_is_visible(bad_loc, 150)
+                    and not await _is_in_agent_sidebar(bad_loc)
+                    and "true" in (
+                        await bad_loc.get_attribute("aria-checked"),
+                        await bad_loc.get_attribute("aria-selected"),
+                        await bad_loc.get_attribute("aria-pressed"),
+                    )
+                ):
+                    diag = await _dump_flow_ui_diagnostics(page, "Output count > 1 (x2/x4) still active")
+                    raise RuntimeError(f"Safety abort: Output count > 1 (x2/x4) detected. Visible: {diag}")
+            except RuntimeError:
+                raise
+            except Exception:  # noqa: BLE001
+                continue
 
     # 8. Verify 10 Sec length (30 credits)
     if await _safe_count(page.get_by_text(re.compile(r"10\s*Sec", re.I))) == 0:
@@ -1172,6 +1416,7 @@ async def _wait_for_flow_video_and_download(context: BrowserContext, page: Page,
     """Wait for rendering to finish, then click the 3-dot card menu (or Download) for 720p/1080p."""
     logger.info("Waiting for Google Flow to render video (timeout=%ds)...", GENERATION_TIMEOUT_SEC)
     deadline = time.monotonic() + GENERATION_TIMEOUT_SEC
+    card_download_attempts = 0
 
     while time.monotonic() < deadline:
         page = await _get_active_page(context, page)
@@ -1196,31 +1441,53 @@ async def _wait_for_flow_video_and_download(context: BrowserContext, page: Page,
             await _dump_flow_ui_diagnostics(page, f"Flow error: {err_text}")
             raise RuntimeError(f"Google Flow reported an error during generation: {err_text}")
 
-        # Check if generation has finished (<video> visible and no real progress spinner)
-        video_el = page.locator("video[src]").last
-        spinner = await _first_visible(
+        # Check if generation has finished (<video> playable/visible and no active generation status text)
+        video_el = page.locator("video").last
+        active_gen_status = await _first_visible(
             page,
             [
-                "[role='progressbar']",
-                "text=/^\\s*(?:Generating\\b(?!\\s+will\\s+use)|Rendering|In\\s+queue)/i",
+                "text=/^\\s*(?:Generating\\b(?!\\s+will\\s+use)|Rendering|In\\s+queue|\\d{1,2}%)/i",
             ],
             timeout_ms=250,
         )
 
-        if await _safe_is_visible(video_el, 400) and not spinner:
-            # Hover over the rendered video card so overlay controls (3-dot menu / Download) appear
+        video_ready = False
+        if await _safe_is_visible(video_el, 400):
             try:
-                await video_el.hover()
-                await asyncio.sleep(0.4)
+                has_media = await video_el.evaluate(
+                    "(v) => Boolean(v.currentSrc || v.src || v.querySelector('source[src]') || v.readyState >= 1)"
+                )
+                video_ready = bool(has_media)
             except Exception:  # noqa: BLE001
-                pass
+                video_ready = True
+
+        # Also check if a Download button is already visible directly (even if <video> hasn't loaded src)
+        direct_dl_ready = await _first_visible(
+            page,
+            [
+                "button[aria-label*='Download' i]",
+                "a[aria-label*='Download' i]",
+                "button:has-text('Download')",
+            ],
+            timeout_ms=250,
+        )
+
+        if (video_ready or direct_dl_ready) and not active_gen_status:
+            # Hover over the rendered video card so overlay controls (3-dot menu / Download) appear
+            if video_ready:
+                try:
+                    await video_el.hover()
+                    await asyncio.sleep(0.5)
+                except Exception:  # noqa: BLE001
+                    pass
 
             async def _attempt_card_download() -> bool:
-                # 1. Try clicking the 3-dot menu button on the generated video card (y >= 80 skips top navbar)
+                # 1. Try clicking the 3-dot menu button on the generated video card (skip top navbar y < 80)
                 card_menu_selectors = [
                     "button:has-text('more_vert')",
                     "button:has-text('more_horiz')",
                     "button[aria-label*='More options' i]",
+                    "button[aria-label*='More actions' i]",
                     "button[aria-label*='Options' i]",
                     "button[aria-label*='More' i]",
                 ]
@@ -1243,6 +1510,7 @@ async def _wait_for_flow_video_and_download(context: BrowserContext, page: Page,
                                     "[role='menuitem']:has-text('Download')",
                                     "button:has-text('Download')",
                                     "a:has-text('Download')",
+                                    "text=/^\\s*Download\\s*$/i",
                                 ],
                                 timeout_ms=900,
                             )
@@ -1253,7 +1521,6 @@ async def _wait_for_flow_video_and_download(context: BrowserContext, page: Page,
                             await asyncio.sleep(0.2)
                         except Exception as exc:  # noqa: BLE001
                             logger.warning("3-dot download attempt note: %s", exc)
-                        break
 
                 # 2. Try direct Download button if exposed directly on card/modal
                 dl_btn = await _first_visible(
@@ -1279,44 +1546,47 @@ async def _wait_for_flow_video_and_download(context: BrowserContext, page: Page,
                 return raw_path
 
             # Click/open the video card so its detail viewer + 3-dot menu / Download button appear
-            try:
-                logger.info("Opening generated video card to access 3-dot / 720p Original download...")
-                await video_el.click()
-                await asyncio.sleep(1.0)
-                if await _attempt_card_download():
-                    return raw_path
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Opening video card attempt note: %s", exc)
+            if video_ready:
+                try:
+                    logger.info("Opening generated video card to access 3-dot / 720p Original download...")
+                    await video_el.click()
+                    await asyncio.sleep(1.2)
+                    if await _attempt_card_download():
+                        return raw_path
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Opening video card attempt note: %s", exc)
 
-            # 3. Fallback: save directly from <video src>
-            try:
-                src = await video_el.get_attribute("src")
-                if src:
-                    if src.startswith("blob:"):
-                        b64_data = await page.evaluate(
-                            """async (blobUrl) => {
-                                const res = await fetch(blobUrl);
-                                const buf = await res.arrayBuffer();
-                                const bytes = new Uint8Array(buf);
-                                let binary = '';
-                                for (let i = 0; i < bytes.byteLength; i++) binary += String.fromCharCode(bytes[i]);
-                                return btoa(binary);
-                            }""",
-                            src,
-                        )
-                        raw_path.write_bytes(base64.b64decode(b64_data))
-                        logger.info("Saved raw video from blob src: %s", raw_path)
-                        return raw_path
-                    if src.startswith("http"):
-                        cookies = await page.context.cookies()
-                        cookie_header = "; ".join(f"{c['name']}={c['value']}" for c in cookies)
-                        resp = requests.get(src, headers={"Cookie": cookie_header}, timeout=120)
-                        resp.raise_for_status()
-                        raw_path.write_bytes(resp.content)
-                        logger.info("Saved raw video from http src: %s", raw_path)
-                        return raw_path
-            except Exception:  # noqa: BLE001
-                pass
+            # 3. Fallback: only grab <video src> after giving 3-dot / Download menu 3 attempts (~10s)
+            card_download_attempts += 1
+            if card_download_attempts >= 3:
+                try:
+                    src = await video_el.evaluate("(v) => v.currentSrc || v.src || (v.querySelector('source') && v.querySelector('source').src) || ''")
+                    if src:
+                        if src.startswith("blob:"):
+                            b64_data = await page.evaluate(
+                                """async (blobUrl) => {
+                                    const res = await fetch(blobUrl);
+                                    const buf = await res.arrayBuffer();
+                                    const bytes = new Uint8Array(buf);
+                                    let binary = '';
+                                    for (let i = 0; i < bytes.byteLength; i++) binary += String.fromCharCode(bytes[i]);
+                                    return btoa(binary);
+                                }""",
+                                src,
+                            )
+                            raw_path.write_bytes(base64.b64decode(b64_data))
+                            logger.info("Saved raw video from blob src: %s", raw_path)
+                            return raw_path
+                        if src.startswith("http"):
+                            cookies = await page.context.cookies()
+                            cookie_header = "; ".join(f"{c['name']}={c['value']}" for c in cookies)
+                            resp = requests.get(src, headers={"Cookie": cookie_header}, timeout=120)
+                            resp.raise_for_status()
+                            raw_path.write_bytes(resp.content)
+                            logger.info("Saved raw video from http src: %s", raw_path)
+                            return raw_path
+                except Exception:  # noqa: BLE001
+                    pass
 
         await asyncio.sleep(2.5)
 
@@ -1344,13 +1614,29 @@ async def generate_video_with_google_flow(context: BrowserContext, prompt: str, 
     except Exception:  # noqa: BLE001
         pass
 
-    # Locate the bottom prompt box (explicitly below the frames, never top search bar)
+    # Ensure the right-hand Agent sidebar is closed so it never captures the prompt box
+    await _close_agent_sidebar_if_open(page)
+
+    # Locate the bottom prompt box (explicitly below the frames, never top search bar or Agent sidebar)
     prompt_box = await _get_bottom_prompt_box(page)
+    if not prompt_box:
+        # Fallback if the composer lives in the visible 'What do you want to create?' input outside Agent sidebar
+        fb_candidates = page.get_by_placeholder(re.compile(r"What do you want to create", re.I))
+        fb_cnt = await _safe_count(fb_candidates)
+        for idx in range(fb_cnt - 1, -1, -1):
+            cand = fb_candidates.nth(idx)
+            if await _safe_is_visible(cand, 300) and not await _is_in_agent_sidebar(cand):
+                prompt_box = cand
+                break
     if not prompt_box:
         diag = await _dump_flow_ui_diagnostics(page, "Bottom prompt box missing")
         raise RuntimeError(f"Could not locate bottom Google Flow prompt box. Visible: {diag}")
 
     logger.info("Filling bottom prompt box (%d chars) and hitting Enter...", len(prompt))
+    try:
+        await prompt_box.scroll_into_view_if_needed()
+    except Exception:  # noqa: BLE001
+        pass
     try:
         await prompt_box.click(timeout=5000)
     except Exception:  # noqa: BLE001
@@ -1401,14 +1687,19 @@ async def generate_video_with_google_flow(context: BrowserContext, prompt: str, 
             pass
 
     if not await _generation_actually_started():
+        # Click the bottom-center arrow/submit button (never 'X' clear button or Agent sidebar)
         submit_btn = await _find_bottom_pill_button(
             page,
             re.compile(r"Start generation|Generate|Create|Send|Submit|arrow_forward|30\s*credits?", re.I),
         )
         if not submit_btn:
-            arrow_loc = page.locator("button:has-text('arrow_forward')").last
-            if await _safe_count(arrow_loc) > 0 and await _safe_is_visible(arrow_loc, 400):
-                submit_btn = arrow_loc
+            arrow_loc = page.locator("button:has-text('arrow_forward')")
+            cnt = await _safe_count(arrow_loc)
+            for idx in range(cnt - 1, -1, -1):
+                cand = arrow_loc.nth(idx)
+                if await _safe_is_visible(cand, 300) and not await _is_in_agent_sidebar(cand):
+                    submit_btn = cand
+                    break
         if submit_btn:
             try:
                 if await submit_btn.is_enabled():
@@ -1419,7 +1710,13 @@ async def generate_video_with_google_flow(context: BrowserContext, prompt: str, 
             except Exception:  # noqa: BLE001
                 pass
 
-    return await _wait_for_flow_video_and_download(context, page, raw_path)
+    downloaded_path = await _wait_for_flow_video_and_download(context, page, raw_path)
+    if not downloaded_path.exists() or downloaded_path.stat().st_size < 100_000:
+        diag = await _dump_flow_ui_diagnostics(page, "Mandatory MP4 download missing or too small")
+        raise RuntimeError(
+            f"Mandatory Google Flow MP4 download failed or produced an invalid file ({downloaded_path}). Visible: {diag}"
+        )
+    return downloaded_path
 
 
 def _find_local_cli_command(raw_path: Path, clean_path: Path) -> Optional[list[str]]:
@@ -1529,27 +1826,28 @@ async def remove_watermark_via_browser(context: BrowserContext, raw_path: Path, 
         logger.info("Uploading raw MP4 to watermark remover: %s", raw_path)
         await file_input.set_input_files(str(raw_path))
 
-        # Wait for "Start Local Cleanup" (or Process/Remove Watermark) to appear & enable after video loads
+        # Wait specifically for "Start Local Cleanup" (never match generic "Start" like "Get Started")
         start_selectors = [
             "button:has-text('Start Local Cleanup')",
             "[role='button']:has-text('Start Local Cleanup')",
             "a:has-text('Start Local Cleanup')",
             "button:has-text('Local Cleanup')",
             "button:has-text('Remove Watermark')",
-            "button:has-text('Process')",
-            "button:has-text('Start')",
         ]
 
         async def _try_click_cleanup_start() -> bool:
             btn = page.get_by_role(
                 "button",
-                name=re.compile(r"Start\s+Local\s+Cleanup|Local\s+Cleanup|Remove\s+Watermark|Process", re.I),
-            ).first
+                name=re.compile(r"Start\s+Local\s+Cleanup|Local\s+Cleanup|Remove\s+Watermark", re.I),
+            ).or_(page.get_by_text(re.compile(r"^\s*Start\s+Local\s+Cleanup\s*$", re.I))).first
             try:
                 if await _safe_count(btn) > 0 and await _safe_is_visible(btn, 400) and await btn.is_enabled():
                     await btn.scroll_into_view_if_needed()
-                    await btn.click()
-                    logger.info("Clicked watermark cleanup button (%s).", (await btn.inner_text()).strip())
+                    try:
+                        await btn.click(timeout=3000)
+                    except Exception:  # noqa: BLE001
+                        await btn.click(force=True)
+                    logger.info("Clicked watermark cleanup button: %s", (await btn.inner_text()).strip())
                     return True
             except Exception:  # noqa: BLE001
                 pass
@@ -1559,18 +1857,24 @@ async def remove_watermark_via_browser(context: BrowserContext, raw_path: Path, 
                 try:
                     if await fallback_btn.is_enabled():
                         await fallback_btn.scroll_into_view_if_needed()
-                        await fallback_btn.click()
-                        logger.info("Clicked watermark cleanup button (%s).", (await fallback_btn.inner_text()).strip())
+                        try:
+                            await fallback_btn.click(timeout=3000)
+                        except Exception:  # noqa: BLE001
+                            await fallback_btn.click(force=True)
+                        logger.info("Clicked watermark cleanup button: %s", (await fallback_btn.inner_text()).strip())
                         return True
                 except Exception:  # noqa: BLE001
                     pass
             return False
 
         clicked_start = False
-        start_deadline = time.monotonic() + 15
+        last_start_click = 0.0
+        start_deadline = time.monotonic() + 20
         while time.monotonic() < start_deadline:
             if await _try_click_cleanup_start():
                 clicked_start = True
+                last_start_click = time.monotonic()
+                await page.wait_for_timeout(1500)
                 break
             await page.wait_for_timeout(500)
 
@@ -1583,9 +1887,6 @@ async def remove_watermark_via_browser(context: BrowserContext, raw_path: Path, 
         ]
 
         while time.monotonic() < deadline:
-            if not clicked_start:
-                clicked_start = await _try_click_cleanup_start()
-
             dl_btn = await _first_visible(page, download_selectors, timeout_ms=1000)
             if dl_btn and await dl_btn.is_enabled():
                 async with page.expect_download(timeout=60_000) as download_info:
@@ -1595,6 +1896,18 @@ async def remove_watermark_via_browser(context: BrowserContext, raw_path: Path, 
                 if clean_path.exists() and clean_path.stat().st_size > 0:
                     logger.info("Browser watermark removal saved: %s (%d bytes)", clean_path, clean_path.stat().st_size)
                     return clean_path
+
+            # Retry clicking "Start Local Cleanup" only if not processing and Download isn't ready yet
+            processing = await _first_visible(
+                page,
+                ["text=/Processing|Removing|Encoding|Decoding|\\d{1,2}%/i"],
+                timeout_ms=250,
+            )
+            if not processing and (not clicked_start or (time.monotonic() - last_start_click) >= 6.0):
+                if await _try_click_cleanup_start():
+                    clicked_start = True
+                    last_start_click = time.monotonic()
+
             await page.wait_for_timeout(2000)
 
         raise TimeoutError(f"Watermark removal did not finish within {WATERMARK_TIMEOUT_SEC}s.")
@@ -1794,12 +2107,16 @@ async def run_video_pipeline(req: VideoPipelineRequest) -> dict:
                 context = await _launch_persistent_browser(pw)
                 try:
                     await generate_video_with_google_flow(context, req.video_prompt, raw_path)
+                    if not raw_path.exists() or raw_path.stat().st_size < 100_000:
+                        raise RuntimeError(f"Mandatory raw MP4 download missing or invalid: {raw_path}")
 
                     watermark_method = "cli"
                     cli_ok = await asyncio.to_thread(try_cli_watermark_removal, raw_path, clean_path)
                     if not cli_ok:
                         watermark_method = "browser"
                         await remove_watermark_via_browser(context, raw_path, clean_path)
+                    if not clean_path.exists() or clean_path.stat().st_size < 100_000:
+                        raise RuntimeError(f"Clean MP4 output missing or invalid after watermark removal: {clean_path}")
                 finally:
                     try:
                         await context.close()

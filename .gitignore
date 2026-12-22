@@ -1,6 +1,7 @@
 # Secrets (CRITICAL - never push!)
 .env
 *.env.local
+FB_PAGE_TOKEN*.txt
 
 # Python virtual environment & cache
 .venv/
